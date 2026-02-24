@@ -1,0 +1,787 @@
+/*
+ * SPDX-License-Identifier: MIT
+ * Copyright (c) 2025 tetsuo
+ * https://x.com/tetsuoai
+ */
+
+#include "dns/SocketDNSNegCache.h"
+#include "dns/SocketDNSWire.h"
+#include "dns/SocketDNSCache-private.h"
+#include "core/Arena.h"
+#include "core/SocketCrypto.h"
+#include "core/SocketUtil.h"
+
+#include <arpa/inet.h>
+#include <pthread.h>
+#include <string.h>
+#include <strings.h>
+#include <time.h>
+
+#define T SocketDNSNegCache_T
+
+
+#define NEGCACHE_HASH_SIZE 257
+
+
+struct NegCacheEntry
+{
+  char name[DNS_NEGCACHE_MAX_NAME + 1];
+  uint16_t qtype;
+  uint16_t qclass;
+  SocketDNS_NegCacheType type;
+  uint32_t ttl;
+  int64_t insert_time_ms;
+  struct NegCacheEntry *hash_next;
+  struct NegCacheEntry *lru_prev;
+  struct NegCacheEntry *lru_next;
+
+
+  int has_soa;
+  char soa_name[DNS_NEGCACHE_MAX_SOA_NAME + 1];
+  unsigned char soa_rdata[DNS_NEGCACHE_MAX_SOA_RDATA];
+  size_t soa_rdlen;
+  uint32_t soa_ttl;
+};
+
+
+struct T
+{
+  Arena_T arena;
+  pthread_mutex_t mutex;
+
+  struct NegCacheEntry *hash_table[NEGCACHE_HASH_SIZE];
+  struct NegCacheEntry *lru_head;
+  struct NegCacheEntry *lru_tail;
+
+  size_t size;
+  size_t max_entries;
+  uint32_t max_ttl;
+
+
+  uint32_t hash_seed;
+
+
+  uint64_t hits;
+  uint64_t misses;
+  uint64_t nxdomain_hits;
+  uint64_t nodata_hits;
+  uint64_t insertions;
+  uint64_t evictions;
+  uint64_t expirations;
+};
+
+
+static unsigned
+compute_hash (T cache, const char *name, uint16_t qtype, uint16_t qclass)
+{
+  return dns_cache_hash_tuple (
+      name, qtype, qclass, cache->hash_seed, NEGCACHE_HASH_SIZE);
+}
+
+
+#define lru_remove(cache, entry) \
+  DNS_LRU_REMOVE ((cache)->lru_head, (cache)->lru_tail, (entry))
+#define lru_add_head(cache, entry) \
+  DNS_LRU_INSERT_HEAD ((cache)->lru_head, (cache)->lru_tail, (entry))
+#define lru_touch(cache, entry) \
+  DNS_LRU_TOUCH ((cache)->lru_head, (cache)->lru_tail, (entry))
+
+
+static void
+hash_remove (T cache, struct NegCacheEntry *entry, unsigned bucket)
+{
+  struct NegCacheEntry **pp = &cache->hash_table[bucket];
+  while (*pp)
+    {
+      if (*pp == entry)
+        {
+          *pp = entry->hash_next;
+          entry->hash_next = NULL;
+          return;
+        }
+      pp = &(*pp)->hash_next;
+    }
+}
+
+
+static void
+entry_free (T cache, struct NegCacheEntry *entry)
+{
+  unsigned bucket
+      = compute_hash (cache, entry->name, entry->qtype, entry->qclass);
+
+  hash_remove (cache, entry, bucket);
+  lru_remove (cache, entry);
+  cache->size--;
+}
+
+
+static void
+evict_lru (T cache)
+{
+  if (cache->lru_tail)
+    {
+      entry_free (cache, cache->lru_tail);
+      cache->evictions++;
+    }
+}
+
+
+static struct NegCacheEntry *
+find_entry (T cache,
+            const char *normalized_name,
+            uint16_t qtype,
+            uint16_t qclass)
+{
+  unsigned bucket = compute_hash (cache, normalized_name, qtype, qclass);
+  struct NegCacheEntry *entry = cache->hash_table[bucket];
+
+  while (entry)
+    {
+      if (entry->qtype == qtype && entry->qclass == qclass
+          && strcasecmp (entry->name, normalized_name) == 0)
+        return entry;
+      entry = entry->hash_next;
+    }
+
+  return NULL;
+}
+
+
+static void
+hash_insert (T cache, struct NegCacheEntry *entry)
+{
+  unsigned bucket
+      = compute_hash (cache, entry->name, entry->qtype, entry->qclass);
+  entry->hash_next = cache->hash_table[bucket];
+  cache->hash_table[bucket] = entry;
+}
+
+
+static struct NegCacheEntry *
+entry_alloc (T cache)
+{
+  return Arena_alloc (
+      cache->arena, sizeof (struct NegCacheEntry), __FILE__, __LINE__);
+}
+
+
+T
+SocketDNSNegCache_new (Arena_T arena)
+{
+  if (arena == NULL)
+    return NULL;
+
+  T cache = Arena_alloc (arena, sizeof (*cache), __FILE__, __LINE__);
+  if (cache == NULL)
+    return NULL;
+
+  memset (cache, 0, sizeof (*cache));
+  cache->arena = arena;
+  cache->max_entries = DNS_NEGCACHE_DEFAULT_MAX;
+  cache->max_ttl = DNS_NEGCACHE_DEFAULT_MAX_TTL;
+
+
+  volatile int seed_initialized = 0;
+  TRY
+  {
+    cache->hash_seed = SocketCrypto_random_uint32 ();
+    seed_initialized = 1;
+  }
+  EXCEPT (SocketCrypto_Failed)
+  {
+    cache->hash_seed = (uint32_t)time (NULL) ^ (uint32_t)(uintptr_t)cache;
+    seed_initialized = 1;
+  }
+  END_TRY;
+
+  if (!seed_initialized)
+    return NULL;
+
+  if (pthread_mutex_init (&cache->mutex, NULL) != 0)
+    return NULL;
+
+  return cache;
+}
+
+void
+SocketDNSNegCache_free (T *cache)
+{
+  if (cache == NULL || *cache == NULL)
+    return;
+
+  pthread_mutex_destroy (&(*cache)->mutex);
+
+
+  *cache = NULL;
+}
+
+SocketDNS_NegCacheResult
+SocketDNSNegCache_lookup (T cache,
+                          const char *qname,
+                          uint16_t qtype,
+                          uint16_t qclass,
+                          SocketDNS_NegCacheEntry *entry)
+{
+  if (cache == NULL || qname == NULL)
+    return DNS_NEG_MISS;
+
+  char normalized[DNS_NEGCACHE_MAX_NAME + 1];
+  socket_util_normalize_hostname (normalized, qname, DNS_NEGCACHE_MAX_NAME + 1);
+
+  int64_t now_ms = Socket_get_monotonic_ms ();
+  SocketDNS_NegCacheResult result = DNS_NEG_MISS;
+
+  pthread_mutex_lock (&cache->mutex);
+
+
+  struct NegCacheEntry *found = find_entry (cache, normalized, 0, qclass);
+  if (found)
+    {
+      if (socket_util_ttl_expired (found->insert_time_ms, found->ttl, now_ms))
+        {
+          entry_free (cache, found);
+          cache->expirations++;
+          found = NULL;
+        }
+      else
+        {
+          result = DNS_NEG_HIT_NXDOMAIN;
+          cache->hits++;
+          cache->nxdomain_hits++;
+          lru_touch (cache, found);
+        }
+    }
+
+
+  if (result == DNS_NEG_MISS)
+    {
+      found = find_entry (cache, normalized, qtype, qclass);
+      if (found)
+        {
+          if (socket_util_ttl_expired (
+                  found->insert_time_ms, found->ttl, now_ms))
+            {
+              entry_free (cache, found);
+              cache->expirations++;
+              found = NULL;
+            }
+          else
+            {
+              result = DNS_NEG_HIT_NODATA;
+              cache->hits++;
+              cache->nodata_hits++;
+              lru_touch (cache, found);
+            }
+        }
+    }
+
+
+  if (entry != NULL && found != NULL)
+    {
+      entry->type = found->type;
+      entry->original_ttl = found->ttl;
+      entry->ttl_remaining = socket_util_ttl_remaining (
+          found->insert_time_ms, found->ttl, now_ms);
+      entry->insert_time_ms = found->insert_time_ms;
+
+
+      entry->soa.has_soa = found->has_soa;
+      if (found->has_soa)
+        {
+          snprintf (
+              entry->soa.name, sizeof (entry->soa.name), "%s", found->soa_name);
+          entry->soa.rdlen = found->soa_rdlen;
+          if (found->soa_rdlen > 0
+              && found->soa_rdlen <= DNS_NEGCACHE_MAX_SOA_RDATA)
+            memcpy (entry->soa.rdata, found->soa_rdata, found->soa_rdlen);
+          entry->soa.original_ttl = found->soa_ttl;
+        }
+      else
+        {
+          memset (&entry->soa, 0, sizeof (entry->soa));
+        }
+    }
+
+  if (result == DNS_NEG_MISS)
+    cache->misses++;
+
+  pthread_mutex_unlock (&cache->mutex);
+
+  return result;
+}
+
+
+static void
+copy_soa_to_entry (struct NegCacheEntry *entry, const SocketDNS_CachedSOA *soa)
+{
+  if (soa == NULL || !soa->has_soa)
+    {
+      entry->has_soa = 0;
+      return;
+    }
+
+  entry->has_soa = 1;
+  snprintf (entry->soa_name, sizeof (entry->soa_name), "%s", soa->name);
+
+  size_t rdlen = soa->rdlen;
+  if (rdlen > DNS_NEGCACHE_MAX_SOA_RDATA)
+    rdlen = DNS_NEGCACHE_MAX_SOA_RDATA;
+
+  entry->soa_rdlen = rdlen;
+  if (rdlen > 0)
+    memcpy (entry->soa_rdata, soa->rdata, rdlen);
+
+  entry->soa_ttl = soa->original_ttl;
+}
+
+
+static int
+insert_entry_common (T cache,
+                     const char *qname,
+                     uint16_t qtype,
+                     uint16_t qclass,
+                     uint32_t ttl,
+                     SocketDNS_NegCacheType type,
+                     const SocketDNS_CachedSOA *soa)
+{
+  if (cache == NULL || qname == NULL)
+    return -1;
+
+
+  if (cache->max_entries == 0)
+    return -1;
+
+
+  size_t qname_len = strlen (qname);
+  if (qname_len > DNS_NEGCACHE_MAX_NAME)
+    return -1;
+
+  char normalized[DNS_NEGCACHE_MAX_NAME + 1];
+  socket_util_normalize_hostname (normalized, qname, DNS_NEGCACHE_MAX_NAME + 1);
+
+
+  if (ttl > cache->max_ttl)
+    ttl = cache->max_ttl;
+
+  pthread_mutex_lock (&cache->mutex);
+
+
+  struct NegCacheEntry *existing
+      = find_entry (cache, normalized, qtype, qclass);
+  if (existing)
+    {
+      existing->ttl = ttl;
+      existing->insert_time_ms = Socket_get_monotonic_ms ();
+      if (soa != NULL)
+        copy_soa_to_entry (existing, soa);
+      lru_touch (cache, existing);
+      pthread_mutex_unlock (&cache->mutex);
+      return 0;
+    }
+
+
+  if (cache->max_entries > 0 && cache->size >= cache->max_entries)
+    evict_lru (cache);
+
+
+  struct NegCacheEntry *entry = entry_alloc (cache);
+  if (entry == NULL)
+    {
+      pthread_mutex_unlock (&cache->mutex);
+      return -1;
+    }
+
+  memset (entry, 0, sizeof (*entry));
+  snprintf (entry->name, sizeof (entry->name), "%s", normalized);
+  entry->qtype = qtype;
+  entry->qclass = qclass;
+  entry->type = type;
+  entry->ttl = ttl;
+  entry->insert_time_ms = Socket_get_monotonic_ms ();
+  if (soa != NULL)
+    copy_soa_to_entry (entry, soa);
+
+  hash_insert (cache, entry);
+  lru_add_head (cache, entry);
+  cache->size++;
+  cache->insertions++;
+
+  pthread_mutex_unlock (&cache->mutex);
+
+  return 0;
+}
+
+int
+SocketDNSNegCache_insert_nxdomain (T cache,
+                                   const char *qname,
+                                   uint16_t qclass,
+                                   uint32_t ttl)
+{
+  return insert_entry_common (
+      cache, qname, 0, qclass, ttl, DNS_NEG_NXDOMAIN, NULL);
+}
+
+int
+SocketDNSNegCache_insert_nodata (
+    T cache, const char *qname, uint16_t qtype, uint16_t qclass, uint32_t ttl)
+{
+  if (qtype == 0)
+    return -1;
+
+  return insert_entry_common (
+      cache, qname, qtype, qclass, ttl, DNS_NEG_NODATA, NULL);
+}
+
+int
+SocketDNSNegCache_insert_nxdomain_with_soa (T cache,
+                                            const char *qname,
+                                            uint16_t qclass,
+                                            uint32_t ttl,
+                                            const SocketDNS_CachedSOA *soa)
+{
+  return insert_entry_common (
+      cache, qname, 0, qclass, ttl, DNS_NEG_NXDOMAIN, soa);
+}
+
+int
+SocketDNSNegCache_insert_nodata_with_soa (T cache,
+                                          const char *qname,
+                                          uint16_t qtype,
+                                          uint16_t qclass,
+                                          uint32_t ttl,
+                                          const SocketDNS_CachedSOA *soa)
+{
+  if (qtype == 0)
+    return -1;
+
+  return insert_entry_common (
+      cache, qname, qtype, qclass, ttl, DNS_NEG_NODATA, soa);
+}
+
+int
+SocketDNSNegCache_remove (T cache, const char *qname)
+{
+  if (cache == NULL || qname == NULL)
+    return 0;
+
+  char normalized[DNS_NEGCACHE_MAX_NAME + 1];
+  socket_util_normalize_hostname (normalized, qname, DNS_NEGCACHE_MAX_NAME + 1);
+
+  int removed = 0;
+
+  pthread_mutex_lock (&cache->mutex);
+
+
+  for (unsigned i = 0; i < NEGCACHE_HASH_SIZE; i++)
+    {
+      struct NegCacheEntry **pp = &cache->hash_table[i];
+      while (*pp)
+        {
+          struct NegCacheEntry *entry = *pp;
+          if (strcasecmp (entry->name, normalized) == 0)
+            {
+              *pp = entry->hash_next;
+              lru_remove (cache, entry);
+              cache->size--;
+              removed++;
+            }
+          else
+            {
+              pp = &entry->hash_next;
+            }
+        }
+    }
+
+  pthread_mutex_unlock (&cache->mutex);
+
+  return removed;
+}
+
+int
+SocketDNSNegCache_remove_nodata (T cache,
+                                 const char *qname,
+                                 uint16_t qtype,
+                                 uint16_t qclass)
+{
+  if (cache == NULL || qname == NULL || qtype == 0)
+    return 0;
+
+  char normalized[DNS_NEGCACHE_MAX_NAME + 1];
+  socket_util_normalize_hostname (normalized, qname, DNS_NEGCACHE_MAX_NAME + 1);
+
+  pthread_mutex_lock (&cache->mutex);
+
+  struct NegCacheEntry *entry = find_entry (cache, normalized, qtype, qclass);
+  if (entry)
+    {
+      entry_free (cache, entry);
+      pthread_mutex_unlock (&cache->mutex);
+      return 1;
+    }
+
+  pthread_mutex_unlock (&cache->mutex);
+
+  return 0;
+}
+
+void
+SocketDNSNegCache_clear (T cache)
+{
+  if (cache == NULL)
+    return;
+
+  pthread_mutex_lock (&cache->mutex);
+
+
+  for (unsigned i = 0; i < NEGCACHE_HASH_SIZE; i++)
+    cache->hash_table[i] = NULL;
+
+
+  cache->lru_head = NULL;
+  cache->lru_tail = NULL;
+  cache->size = 0;
+
+  pthread_mutex_unlock (&cache->mutex);
+}
+
+void
+SocketDNSNegCache_set_max_entries (T cache, size_t max_entries)
+{
+  if (cache == NULL)
+    return;
+
+  pthread_mutex_lock (&cache->mutex);
+  cache->max_entries = max_entries;
+
+
+  while (max_entries > 0 && cache->size > max_entries)
+    evict_lru (cache);
+
+  pthread_mutex_unlock (&cache->mutex);
+}
+
+void
+SocketDNSNegCache_set_max_ttl (T cache, uint32_t max_ttl)
+{
+  if (cache == NULL)
+    return;
+
+  pthread_mutex_lock (&cache->mutex);
+  cache->max_ttl = max_ttl;
+  pthread_mutex_unlock (&cache->mutex);
+}
+
+void
+SocketDNSNegCache_stats (T cache, SocketDNS_NegCacheStats *stats)
+{
+  if (cache == NULL || stats == NULL)
+    return;
+
+  pthread_mutex_lock (&cache->mutex);
+
+  stats->hits = cache->hits;
+  stats->misses = cache->misses;
+  stats->nxdomain_hits = cache->nxdomain_hits;
+  stats->nodata_hits = cache->nodata_hits;
+  stats->insertions = cache->insertions;
+  stats->evictions = cache->evictions;
+  stats->expirations = cache->expirations;
+  stats->current_size = cache->size;
+  stats->max_entries = cache->max_entries;
+  stats->max_ttl = cache->max_ttl;
+
+  uint64_t total = stats->hits + stats->misses;
+  stats->hit_rate = (total > 0) ? ((double)stats->hits / total) : 0.0;
+
+  pthread_mutex_unlock (&cache->mutex);
+}
+
+const char *
+SocketDNSNegCache_type_name (SocketDNS_NegCacheType type)
+{
+  switch (type)
+    {
+    case DNS_NEG_NXDOMAIN:
+      return "NXDOMAIN";
+    case DNS_NEG_NODATA:
+      return "NODATA";
+    default:
+      return "UNKNOWN";
+    }
+}
+
+const char *
+SocketDNSNegCache_result_name (SocketDNS_NegCacheResult result)
+{
+  switch (result)
+    {
+    case DNS_NEG_MISS:
+      return "MISS";
+    case DNS_NEG_HIT_NXDOMAIN:
+      return "HIT_NXDOMAIN";
+    case DNS_NEG_HIT_NODATA:
+      return "HIT_NODATA";
+    default:
+      return "UNKNOWN";
+    }
+}
+
+
+static int
+encode_soa_authority (const SocketDNS_NegCacheEntry *entry,
+                      uint16_t qclass,
+                      unsigned char *buf,
+                      size_t buflen,
+                      size_t offset,
+                      size_t *bytes_written)
+{
+  if (entry == NULL || buf == NULL || bytes_written == NULL)
+    return -1;
+
+  size_t start_offset = offset;
+
+
+  uint32_t decremented_ttl = entry->ttl_remaining;
+
+
+  if (entry->soa.original_ttl > 0)
+    {
+      if (decremented_ttl > entry->soa.original_ttl)
+        decremented_ttl = entry->soa.original_ttl;
+    }
+
+
+  size_t soa_name_len = 0;
+
+
+  size_t label_count = 1;
+  for (const char *p = entry->soa.name; *p; p++)
+    {
+      if (*p == '.')
+        label_count++;
+    }
+
+  size_t estimated_name_len = strlen (entry->soa.name) + label_count + 1;
+  if (estimated_name_len > DNS_MAX_NAME_LEN)
+    estimated_name_len = DNS_MAX_NAME_LEN;
+
+
+  size_t required_space = estimated_name_len + 10 + entry->soa.rdlen;
+  if (offset + required_space > buflen)
+    return -1;
+
+
+  if (SocketDNS_name_encode (
+          entry->soa.name, buf + offset, buflen - offset, &soa_name_len)
+      != 0)
+    return -1;
+  offset += soa_name_len;
+
+
+  if (offset + 10 + entry->soa.rdlen > buflen)
+    return -1;
+
+
+  buf[offset++] = 0;
+  buf[offset++] = 6;
+
+
+  buf[offset++] = 0;
+  buf[offset++] = (uint8_t)qclass;
+
+
+  buf[offset++] = (uint8_t)(decremented_ttl >> 24);
+  buf[offset++] = (uint8_t)(decremented_ttl >> 16);
+  buf[offset++] = (uint8_t)(decremented_ttl >> 8);
+  buf[offset++] = (uint8_t)(decremented_ttl);
+
+
+  buf[offset++] = (uint8_t)(entry->soa.rdlen >> 8);
+  buf[offset++] = (uint8_t)(entry->soa.rdlen);
+
+
+  memcpy (buf + offset, entry->soa.rdata, entry->soa.rdlen);
+  offset += entry->soa.rdlen;
+
+  *bytes_written = offset - start_offset;
+  return 0;
+}
+
+int
+SocketDNSNegCache_build_response (const SocketDNS_NegCacheEntry *entry,
+                                  const char *qname,
+                                  uint16_t qtype,
+                                  uint16_t qclass,
+                                  uint16_t query_id,
+                                  unsigned char *buf,
+                                  size_t buflen,
+                                  size_t *written)
+{
+  if (entry == NULL || qname == NULL || buf == NULL)
+    return -1;
+
+
+  if (buflen < DNS_HEADER_SIZE + DNS_QUESTION_FIXED_SIZE + DNS_MAX_NAME_LEN)
+    return -1;
+
+  size_t offset = 0;
+
+
+  SocketDNS_Header header;
+  memset (&header, 0, sizeof (header));
+  header.id = query_id;
+  header.qr = 1;
+  header.opcode = 0;
+  header.aa = 0;
+  header.tc = 0;
+  header.rd = 1;
+  header.ra = 1;
+  header.z = 0;
+  header.qdcount = 1;
+  header.ancount = 0;
+  header.arcount = 0;
+
+
+  if (entry->type == DNS_NEG_NXDOMAIN)
+    header.rcode = DNS_RCODE_NXDOMAIN;
+  else
+    header.rcode = DNS_RCODE_NOERROR;
+
+
+  header.nscount = entry->soa.has_soa ? 1 : 0;
+
+
+  if (SocketDNS_header_encode (&header, buf, buflen) != 0)
+    return -1;
+  offset += DNS_HEADER_SIZE;
+
+
+  SocketDNS_Question question;
+  SocketDNS_question_init (&question, qname, qtype);
+  question.qclass = qclass;
+
+  size_t question_len = 0;
+  if (SocketDNS_question_encode (
+          &question, buf + offset, buflen - offset, &question_len)
+      != 0)
+    return -1;
+  offset += question_len;
+
+
+  if (entry->soa.has_soa && entry->soa.rdlen > 0)
+    {
+      size_t soa_bytes = 0;
+      if (encode_soa_authority (entry, qclass, buf, buflen, offset, &soa_bytes)
+          != 0)
+        return -1;
+      offset += soa_bytes;
+    }
+
+  if (written != NULL)
+    *written = offset;
+
+  return 0;
+}
+
+#undef T

@@ -1,0 +1,105 @@
+/*
+ * SPDX-License-Identifier: MIT
+ * Copyright (c) 2025 tetsuo
+ * https://x.com/tetsuoai
+ */
+
+#ifndef SOCKETHTTP3_CONSTANTS_INCLUDED
+#define SOCKETHTTP3_CONSTANTS_INCLUDED
+
+#include <stdint.h>
+
+
+typedef enum
+{
+  HTTP3_FRAME_DATA = 0x00,
+  HTTP3_FRAME_HEADERS = 0x01,
+  HTTP3_FRAME_CANCEL_PUSH = 0x03,
+  HTTP3_FRAME_SETTINGS = 0x04,
+  HTTP3_FRAME_PUSH_PROMISE = 0x05,
+  HTTP3_FRAME_GOAWAY = 0x07,
+  HTTP3_FRAME_MAX_PUSH_ID = 0x0d
+} SocketHTTP3_FrameType;
+
+#define HTTP3_H2_FRAME_PRIORITY 0x02
+#define HTTP3_H2_FRAME_PING 0x06
+#define HTTP3_H2_FRAME_WINDOW_UPDATE 0x08
+#define HTTP3_H2_FRAME_CONTINUATION 0x09
+
+
+#define HTTP3_IS_RESERVED_H2_FRAME(type)                              \
+  ((type) == HTTP3_H2_FRAME_PRIORITY || (type) == HTTP3_H2_FRAME_PING \
+   || (type) == HTTP3_H2_FRAME_WINDOW_UPDATE                          \
+   || (type) == HTTP3_H2_FRAME_CONTINUATION)
+
+
+typedef enum
+{
+  H3_NO_ERROR = 0x0100,
+  H3_GENERAL_PROTOCOL_ERROR = 0x0101,
+  H3_INTERNAL_ERROR = 0x0102,
+  H3_STREAM_CREATION_ERROR = 0x0103,
+  H3_CLOSED_CRITICAL_STREAM = 0x0104,
+  H3_FRAME_UNEXPECTED = 0x0105,
+  H3_FRAME_ERROR = 0x0106,
+  H3_EXCESSIVE_LOAD = 0x0107,
+  H3_ID_ERROR = 0x0108,
+  H3_SETTINGS_ERROR = 0x0109,
+  H3_MISSING_SETTINGS = 0x010a,
+  H3_REQUEST_REJECTED = 0x010b,
+  H3_REQUEST_CANCELLED = 0x010c,
+  H3_REQUEST_INCOMPLETE = 0x010d,
+  H3_MESSAGE_ERROR = 0x010e,
+  H3_CONNECT_ERROR = 0x010f,
+  H3_VERSION_FALLBACK = 0x0110
+} SocketHTTP3_ErrorCode;
+
+
+typedef enum
+{
+  H3_SETTINGS_QPACK_MAX_TABLE_CAPACITY = 0x01,
+  H3_SETTINGS_MAX_FIELD_SECTION_SIZE = 0x06,
+  H3_SETTINGS_QPACK_BLOCKED_STREAMS = 0x07
+} SocketHTTP3_SettingsId;
+
+#define HTTP3_H2_SETTINGS_HEADER_TABLE_SIZE 0x01
+
+
+#define HTTP3_H2_SETTINGS_ENABLE_PUSH 0x02
+#define HTTP3_H2_SETTINGS_MAX_CONCURRENT_STREAMS 0x03
+#define HTTP3_H2_SETTINGS_INITIAL_WINDOW_SIZE 0x04
+#define HTTP3_H2_SETTINGS_MAX_FRAME_SIZE 0x05
+
+
+#define HTTP3_IS_RESERVED_H2_SETTING(id)               \
+  ((id) == HTTP3_H2_SETTINGS_ENABLE_PUSH               \
+   || (id) == HTTP3_H2_SETTINGS_MAX_CONCURRENT_STREAMS \
+   || (id) == HTTP3_H2_SETTINGS_INITIAL_WINDOW_SIZE    \
+   || (id) == HTTP3_H2_SETTINGS_MAX_FRAME_SIZE)
+
+
+typedef enum
+{
+  H3_STREAM_TYPE_CONTROL = 0x00,
+  H3_STREAM_TYPE_PUSH = 0x01,
+  H3_STREAM_TYPE_QPACK_ENCODER = 0x02,
+  H3_STREAM_TYPE_QPACK_DECODER = 0x03
+} SocketHTTP3_StreamType;
+
+
+#define H3_IS_GREASE(val) \
+  (((uint64_t)(val) >= 0x21) && (((uint64_t)(val) - 0x21) % 0x1f == 0))
+
+
+const char *SocketHTTP3_frame_type_name (uint64_t type);
+
+
+const char *SocketHTTP3_error_code_name (uint64_t code);
+
+
+const char *SocketHTTP3_stream_type_name (uint64_t type);
+
+
+const char *SocketHTTP3_settings_name (uint64_t id);
+
+#endif

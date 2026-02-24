@@ -1,0 +1,20 @@
+# Build artifacts
+scanner/build/
+tetsuo-pulse/build/
+
+# quictls submodule build output
+deps/quictls/install/
+deps/quictls/*.o
+
+# Python
+.venv/
+__pycache__/
+*.pyc
+
+# TLS test certs
+server.crt
+server.key
+
+# IDE
+.cache/
+compile_commands.json

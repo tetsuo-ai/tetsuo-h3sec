@@ -1,0 +1,269 @@
+/*
+ * SPDX-License-Identifier: MIT
+ * Copyright (c) 2025 tetsuo
+ * https://x.com/tetsuoai
+ */
+
+#ifndef SOCKETTLSCONFIG_INCLUDED
+#define SOCKETTLSCONFIG_INCLUDED
+
+
+struct SocketTLSConfig_T
+{
+  int min_version;
+
+
+  int max_version;
+
+
+  int handshake_timeout_ms;
+
+
+  int shutdown_timeout_ms;
+
+
+  int poll_interval_ms;
+};
+
+typedef struct SocketTLSConfig_T SocketTLSConfig_T;
+
+
+extern void SocketTLS_config_defaults (SocketTLSConfig_T *config);
+
+#if SOCKET_HAS_TLS
+
+#include <openssl/err.h>
+#include <openssl/opensslv.h>
+#include <openssl/ssl.h>
+#include <openssl/x509.h>
+#include <openssl/x509v3.h>
+
+#if OPENSSL_VERSION_NUMBER >= 0x10100000L && !defined(OPENSSL_NO_CT)
+#define SOCKET_HAS_CT_SUPPORT 1
+#else
+#define SOCKET_HAS_CT_SUPPORT 0
+#endif
+
+
+#ifndef SOCKET_TLS_MIN_VERSION
+#define SOCKET_TLS_MIN_VERSION TLS1_2_VERSION
+#endif
+
+
+#ifndef SOCKET_TLS_MAX_VERSION
+#define SOCKET_TLS_MAX_VERSION TLS1_3_VERSION
+#endif
+
+
+#define SOCKET_TLS13_CIPHERSUITES                                        \
+  "TLS_AES_256_GCM_SHA384:TLS_CHACHA20_POLY1305_SHA256:TLS_AES_128_GCM_" \
+  "SHA256"
+
+
+#ifndef SOCKET_TLS_DEFAULT_HANDSHAKE_TIMEOUT_MS
+#define SOCKET_TLS_DEFAULT_HANDSHAKE_TIMEOUT_MS 30000
+#endif
+
+
+#ifndef SOCKET_TLS_DEFAULT_SHUTDOWN_TIMEOUT_MS
+#define SOCKET_TLS_DEFAULT_SHUTDOWN_TIMEOUT_MS 5000
+#endif
+
+
+#ifndef SOCKET_TLS_MIN_SHUTDOWN_TIMEOUT_MS
+#define SOCKET_TLS_MIN_SHUTDOWN_TIMEOUT_MS 1000
+#endif
+
+
+#ifndef SOCKET_TLS_POLL_INTERVAL_MS
+#define SOCKET_TLS_POLL_INTERVAL_MS 100
+#endif
+
+
+#ifndef SOCKET_TLS_BUFFER_SIZE
+#define SOCKET_TLS_BUFFER_SIZE 16384
+#endif
+
+
+#ifndef SOCKET_TLS_MAX_CERT_CHAIN_DEPTH
+#define SOCKET_TLS_MAX_CERT_CHAIN_DEPTH 10
+#endif
+
+
+#ifndef SOCKET_TLS_MAX_ALPN_LEN
+#define SOCKET_TLS_MAX_ALPN_LEN 255
+#endif
+
+
+#ifndef SOCKET_TLS_MAX_ALPN_TOTAL_BYTES
+#define SOCKET_TLS_MAX_ALPN_TOTAL_BYTES 1024
+#endif
+
+
+#ifndef SOCKET_TLS_MAX_SNI_LEN
+#define SOCKET_TLS_MAX_SNI_LEN 255
+#endif
+
+
+#ifndef SOCKET_TLS_SESSION_CACHE_SIZE
+#define SOCKET_TLS_SESSION_CACHE_SIZE 1000
+#endif
+
+
+#ifndef SOCKET_TLS_ERROR_BUFSIZE
+#define SOCKET_TLS_ERROR_BUFSIZE 512
+#endif
+
+
+#ifndef SOCKET_TLS_OPENSSL_ERRSTR_BUFSIZE
+#define SOCKET_TLS_OPENSSL_ERRSTR_BUFSIZE 256
+#endif
+
+
+#ifndef SOCKET_TLS_MAX_SNI_CERTS
+#define SOCKET_TLS_MAX_SNI_CERTS 100
+#endif
+
+
+#ifndef SOCKET_TLS_SNI_INITIAL_CAPACITY
+#define SOCKET_TLS_SNI_INITIAL_CAPACITY 4
+#endif
+
+
+#ifndef SOCKET_TLS_MAX_ALPN_PROTOCOLS
+#define SOCKET_TLS_MAX_ALPN_PROTOCOLS 16
+#endif
+
+
+#ifndef SOCKET_TLS_TICKET_KEY_LEN
+#define SOCKET_TLS_TICKET_KEY_LEN 80
+#endif
+
+
+#ifndef SOCKET_TLS_SESSION_TIMEOUT_DEFAULT
+#define SOCKET_TLS_SESSION_TIMEOUT_DEFAULT 300L
+#endif
+
+
+#ifndef SOCKET_TLS_SESSION_MAX_TIMEOUT
+#define SOCKET_TLS_SESSION_MAX_TIMEOUT 2592000L
+#endif
+
+
+#ifndef SOCKET_TLS_MAX_OCSP_RESPONSE_LEN
+#define SOCKET_TLS_MAX_OCSP_RESPONSE_LEN (64 * 1024)
+#endif
+
+
+#ifndef SOCKET_TLS_MAX_PATH_LEN
+#define SOCKET_TLS_MAX_PATH_LEN 4096
+#endif
+
+
+#ifndef SOCKET_TLS_MAX_LABEL_LEN
+#define SOCKET_TLS_MAX_LABEL_LEN 63
+#endif
+
+
+#ifndef SOCKET_TLS_MAX_PINS
+#define SOCKET_TLS_MAX_PINS 32
+#endif
+
+
+#ifndef SOCKET_TLS_PIN_HASH_LEN
+#define SOCKET_TLS_PIN_HASH_LEN 32
+#endif
+
+
+#ifndef SOCKET_TLS_PIN_INITIAL_CAPACITY
+#define SOCKET_TLS_PIN_INITIAL_CAPACITY 4
+#endif
+
+
+#ifndef SOCKET_TLS_KTLS_ENABLED
+#define SOCKET_TLS_KTLS_ENABLED 1
+#endif
+
+
+#ifndef SOCKET_TLS_KTLS_MIN_KERNEL_TX
+#define SOCKET_TLS_KTLS_MIN_KERNEL_TX 0x040D00
+#endif
+
+
+#ifndef SOCKET_TLS_KTLS_MIN_KERNEL_RX
+#define SOCKET_TLS_KTLS_MIN_KERNEL_RX 0x041100
+#endif
+
+
+#ifndef SOCKET_TLS_KTLS_MIN_KERNEL_CHACHA
+#define SOCKET_TLS_KTLS_MIN_KERNEL_CHACHA 0x050B00
+#endif
+
+
+#ifndef SOCKET_TLS_KTLS_SENDFILE_BUFSIZE
+#define SOCKET_TLS_KTLS_SENDFILE_BUFSIZE (64 * 1024)
+#endif
+
+
+#ifndef SOCKET_TLS_CRL_MIN_REFRESH_INTERVAL
+#define SOCKET_TLS_CRL_MIN_REFRESH_INTERVAL 60
+#endif
+
+
+#ifndef SOCKET_TLS_CRL_MAX_REFRESH_INTERVAL
+#define SOCKET_TLS_CRL_MAX_REFRESH_INTERVAL (365LL * 24 * 3600)
+#endif
+
+
+#ifndef SOCKET_TLS_MAX_CERT_FILE_SIZE
+#define SOCKET_TLS_MAX_CERT_FILE_SIZE (1024 * 1024)
+#endif
+
+
+#ifndef SOCKET_TLS_MAX_CRL_SIZE
+#define SOCKET_TLS_MAX_CRL_SIZE (10 * 1024 * 1024)
+
+
+#define SOCKET_TLS_MAX_CRL_FILES_IN_DIR 1000
+#endif
+
+
+#ifndef SOCKET_TLS_CRL_MAX_PATH_LEN
+#define SOCKET_TLS_CRL_MAX_PATH_LEN 4096
+#endif
+
+
+#ifndef SOCKET_TLS_DEFAULT_EARLY_DATA_SIZE
+#define SOCKET_TLS_DEFAULT_EARLY_DATA_SIZE 16384
+#endif
+
+
+#ifndef SOCKET_TLS_MAX_RENEGOTIATIONS
+#define SOCKET_TLS_MAX_RENEGOTIATIONS 3
+#endif
+
+
+#ifndef SOCKET_TLS_OCSP_MAX_AGE_SECONDS
+#define SOCKET_TLS_OCSP_MAX_AGE_SECONDS 300
+#endif
+
+#else
+
+
+#ifndef SSL_CTX
+typedef void SSL_CTX;
+#endif
+#ifndef SSL
+typedef void SSL;
+#endif
+#ifndef X509
+typedef void X509;
+#endif
+#ifndef X509_STORE
+typedef void X509_STORE;
+#endif
+
+#endif
+
+
+#endif

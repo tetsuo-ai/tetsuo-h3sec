@@ -1,0 +1,4 @@
+[submodule "deps/quictls"]
+	path = deps/quictls
+	url = https://github.com/quictls/openssl.git
+	branch = openssl-3.1.7+quic
